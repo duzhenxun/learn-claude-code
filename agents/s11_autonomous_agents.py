@@ -92,11 +92,12 @@ import threading
 import time
 import uuid
 from pathlib import Path
+import httpx
 
 from anthropic import Anthropic
 from dotenv import load_dotenv
 
-load_dotenv(override=True)
+load_dotenv()
 if os.getenv("ANTHROPIC_BASE_URL"):
     os.environ.pop("ANTHROPIC_AUTH_TOKEN", None)
 
@@ -106,6 +107,9 @@ MODEL = os.environ["MODEL_ID"]
 TEAM_DIR = WORKDIR / ".team"
 INBOX_DIR = TEAM_DIR / "inbox"
 TASKS_DIR = WORKDIR / ".tasks"
+BASE_URL = os.getenv("ANTHROPIC_BASE_URL", "")
+API_KEY = os.getenv("OPENAI_API_KEY") or os.getenv("ANTHROPIC_API_KEY", "")
+OPENAI_COMPAT = "/chat/completions" in BASE_URL
 
 POLL_INTERVAL = 5
 IDLE_TIMEOUT = 60
@@ -126,6 +130,20 @@ plan_requests = {}
 _tracker_lock = threading.Lock()
 _claim_lock = threading.Lock()
 
+def _tools_to_openai(tools: list) -> list:
+    out = []
+    for t in tools:
+        out.append({"type": "function", "function": {"name": t["name"], "description": t["description"], "parameters": t["input_schema"]}})
+    return out
+
+def _chat_completions_create(messages: list, tools: list) -> dict:
+    auth_header = os.getenv("OPENAI_AUTH_HEADER", "Authorization")
+    headers = {auth_header: f"Bearer {API_KEY}", "Content-Type": "application/json"}
+    payload = {"model": MODEL, "messages": messages, "tools": tools, "tool_choice": "auto", "temperature": 0}
+    with httpx.Client(timeout=120) as c:
+        r = c.post(BASE_URL, headers=headers, json=payload)
+    r.raise_for_status()
+    return r.json()
 
 # -- MessageBus: JSONL inbox per teammate --
 class MessageBus:

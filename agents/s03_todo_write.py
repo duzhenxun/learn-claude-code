@@ -63,12 +63,14 @@ Key insight: "The agent can track its own progress -- and I can see it."
 
 import os
 import subprocess
+import json
 from pathlib import Path
 
 from anthropic import Anthropic
 from dotenv import load_dotenv
+import httpx
 
-load_dotenv(override=True)
+load_dotenv()
 
 if os.getenv("ANTHROPIC_BASE_URL"):
     os.environ.pop("ANTHROPIC_AUTH_TOKEN", None)
@@ -76,6 +78,9 @@ if os.getenv("ANTHROPIC_BASE_URL"):
 WORKDIR = Path.cwd()
 client = Anthropic(base_url=os.getenv("ANTHROPIC_BASE_URL"))
 MODEL = os.environ["MODEL_ID"]
+BASE_URL = os.getenv("ANTHROPIC_BASE_URL", "")
+API_KEY = os.getenv("OPENAI_API_KEY") or os.getenv("ANTHROPIC_API_KEY", "")
+OPENAI_COMPAT = "/chat/completions" in BASE_URL
 
 SYSTEM = f"""You are a coding agent at {WORKDIR}.
 Use the todo tool to plan multi-step tasks. Mark in_progress before starting, completed when done.
@@ -88,14 +93,30 @@ class TodoManager:
         self.items = []
 
     def update(self, items: list) -> str:
+        if isinstance(items, str):
+            items = [items]
+        elif isinstance(items, dict):
+            items = [items]
+        elif not isinstance(items, list):
+            items = [str(items)]
+        normalized = []
+        for i, item in enumerate(items):
+            if isinstance(item, dict):
+                text = str(item.get("text", "")).strip()
+                status = str(item.get("status", "pending")).lower()
+                item_id = str(item.get("id", str(i + 1)))
+                normalized.append({"id": item_id, "text": text, "status": status})
+            else:
+                normalized.append({"id": str(i + 1), "text": str(item).strip(), "status": "pending"})
+        items = normalized
         if len(items) > 20:
             raise ValueError("Max 20 todos allowed")
         validated = []
         in_progress_count = 0
         for i, item in enumerate(items):
-            text = str(item.get("text", "")).strip()
-            status = str(item.get("status", "pending")).lower()
-            item_id = str(item.get("id", str(i + 1)))
+            text = item["text"]
+            status = item["status"]
+            item_id = item["id"]
             if not text:
                 raise ValueError(f"Item {item_id}: text required")
             if status not in ("pending", "in_progress", "completed"):
@@ -193,6 +214,46 @@ TOOLS = [
      "input_schema": {"type": "object", "properties": {"items": {"type": "array", "items": {"type": "object", "properties": {"id": {"type": "string"}, "text": {"type": "string"}, "status": {"type": "string", "enum": ["pending", "in_progress", "completed"]}}, "required": ["id", "text", "status"]}}}, "required": ["items"]}},
 ]
 
+def openai_tools():
+    return [
+        {"type": "function", "function": {
+            "name": "bash", "description": "Run a shell command.",
+            "parameters": {"type": "object", "properties": {"command": {"type": "string"}}, "required": ["command"]},
+        }},
+        {"type": "function", "function": {
+            "name": "read_file", "description": "Read file contents.",
+            "parameters": {"type": "object", "properties": {"path": {"type": "string"}, "limit": {"type": "integer"}}, "required": ["path"]},
+        }},
+        {"type": "function", "function": {
+            "name": "write_file", "description": "Write content to file.",
+            "parameters": {"type": "object", "properties": {"path": {"type": "string"}, "content": {"type": "string"}}, "required": ["path", "content"]},
+        }},
+        {"type": "function", "function": {
+            "name": "edit_file", "description": "Replace exact text in file.",
+            "parameters": {"type": "object", "properties": {"path": {"type": "string"}, "old_text": {"type": "string"}, "new_text": {"type": "string"}}, "required": ["path", "old_text", "new_text"]},
+        }},
+        {"type": "function", "function": {
+            "name": "todo", "description": "Update task list.",
+            "parameters": {"type": "object", "properties": {"items": {"type": "array"}}, "required": ["items"]},
+        }},
+    ]
+
+def chat_completions_create(messages: list) -> dict:
+    auth_header = os.getenv("OPENAI_AUTH_HEADER", "Authorization")
+    headers = {auth_header: f"Bearer {API_KEY}", "Content-Type": "application/json"}
+    payload = {
+        "model": MODEL,
+        "messages": messages,
+        "tools": openai_tools(),
+        "tool_choice": "auto",
+        "temperature": 0,
+    }
+    print(messages)
+    with httpx.Client(timeout=120) as c:
+        r = c.post(BASE_URL, headers=headers, json=payload)
+    r.raise_for_status()
+    return r.json()
+
 
 # -- Agent loop with nag reminder injection --
 def agent_loop(messages: list):
@@ -226,9 +287,53 @@ def agent_loop(messages: list):
         rounds_since_todo = 0 if used_todo else rounds_since_todo + 1
         messages.append({"role": "user", "content": results})
 
+def agent_loop_openai(messages: list):
+    rounds_since_todo = 0
+    while True:
+        if rounds_since_todo >= 3 and messages:
+            last = messages[-1]
+            if last.get("role") == "user" and isinstance(last.get("content"), list):
+                last["content"].insert(0, {"type": "text", "text": "<reminder>Update your todos.</reminder>"})
+        data = chat_completions_create(messages)
+        msg = data["choices"][0]["message"]
+        tool_calls = msg.get("tool_calls", [])
+        assistant_message = {"role": "assistant"}
+        if msg.get("content") is not None:
+            assistant_message["content"] = msg["content"]
+        if tool_calls:
+            assistant_message["tool_calls"] = tool_calls
+        messages.append(assistant_message)
+        if not tool_calls:
+            text = msg.get("content", "")
+            if text:
+                print(text)
+            return
+        used_todo = False
+        for tc in tool_calls:
+            name = tc["function"]["name"]
+            args = json.loads(tc["function"].get("arguments", "{}"))
+            if name == "bash":
+                output = run_bash(args.get("command", ""))
+            elif name == "read_file":
+                output = run_read(args.get("path", ""), args.get("limit"))
+            elif name == "write_file":
+                output = run_write(args.get("path", ""), args.get("content", ""))
+            elif name == "edit_file":
+                output = run_edit(args.get("path", ""), args.get("old_text", ""), args.get("new_text", ""))
+            elif name == "todo":
+                output = TODO.update(args.get("items", []))
+                used_todo = True
+            else:
+                output = f"Unknown tool: {name}"
+            print(f"> {name}: {str(output)[:200]}")
+            messages.append({"role": "tool", "tool_call_id": tc["id"], "content": output})
+        rounds_since_todo = 0 if used_todo else rounds_since_todo + 1
+
 
 if __name__ == "__main__":
     history = []
+    if OPENAI_COMPAT:
+        history.append({"role": "system", "content": SYSTEM})
     while True:
         try:
             query = input("\033[36ms03 >> \033[0m")
@@ -236,6 +341,14 @@ if __name__ == "__main__":
             break
         if query.strip().lower() in ("q", "exit", ""):
             break
-        history.append({"role": "user", "content": query})
-        agent_loop(history)
-        print()
+        if OPENAI_COMPAT:
+            history.append({"role": "user", "content": query})
+            try:
+                agent_loop_openai(history)
+            except Exception as e:
+                print(f"Error: {e}")
+            print()
+        else:
+            history.append({"role": "user", "content": query})
+            agent_loop(history)
+            print()

@@ -3,14 +3,18 @@
 s07_task_system.py - Tasks
 核心目标
 
-- 把“会话态的 Todo”升级为“磁盘持久化的任务系统”，让状态在 s06 的压缩后仍能幸存，并可被其他进程/智能体共享。
+- 把“会话态的 Todo”升级为“磁盘持久化的任务系统”，让状态在 s06 的压缩后仍能幸存，
+  并可被其他进程/智能体共享。
 - 引入依赖图（blocks/blockedBy），保证多任务的执行顺序与解锁逻辑。
 关键组件
 
 - TaskManager（文件为真实来源）
-  - 存储形态：每个任务一个 JSON（通常位于任务目录），包含 id、subject、description、status、blocks、blockedBy 等字段。
-  - CRUD 能力：create/update/get/list，更新时会先从磁盘重载、修改内存对象、再落盘，避免并发写覆盖。
-  - 依赖维护：当 A addBlocks B 时，A.blocks 加入 B，且 B.blockedBy 加入 A；当某任务完成（completed），会清理它对他人的阻塞关系。
+  - 存储形态：每个任务一个 JSON（通常位于任务目录），包含 id、subject、
+    description、status、blocks、blockedBy 等字段。
+  - CRUD 能力：create/update/get/list，更新时会先从磁盘重载、修改内存对象、
+    再落盘，避免并发写覆盖。
+  - 依赖维护：当 A addBlocks B 时，A.blocks 加入 B，且 B.blockedBy 加入 A；
+    当某任务完成（completed），会清理它对他人的阻塞关系。
   - 参考实现位置（依赖清理与更新示例）： docs/en/s07-task-system.md:81-96
 新增工具
 
@@ -22,7 +26,8 @@ s07_task_system.py - Tasks
 - 位置（工具清单与循环）： s07_task_system.py:198-242
 Agent 循环变化
 
-- 循环框架仍未变：调用模型 → 若有 tool_use → 执行工具 → 将 tool_result 作为 user 内容回灌 → 继续。
+- 循环框架仍未变：调用模型 → 若有 tool_use → 执行工具 → 将 tool_result 作为
+  user 内容回灌 → 继续。
 - 变化在于工具集合加入了 task_*，模型可以先规划任务看板，再按依赖顺序推进。
 - 参考：循环实现片段： s07_task_system.py:209-236
 为什么从 Todo 迁移到 Task
@@ -35,7 +40,8 @@ Agent 循环变化
 - 背后原则：状态外化到文件系统，避免因上下文裁剪而丢失关键信息。
 使用示例（在提示符 s07 >> 输入自然语言指令）
 
-- Create 3 tasks: "Setup project", "Write code", "Write tests". Make them depend on each other in order.
+- Create 3 tasks: "Setup project", "Write code", "Write tests".
+  Make them depend on each other in order.
 - List all tasks and show the dependency graph
 - Complete task 1 and then list tasks to see task 2 unblocked
 - Create a task board for refactoring: parse -> transform -> emit -> test
@@ -50,8 +56,10 @@ Agent 循环变化
 工程要点
 
 - 写入纪律：每次更新前都 reload 最新 JSON，变更后原子写回，避免并发覆盖。
-- 可观测性：任务看板作为共享真相来源；结合 s06 的转录机制，能够在调试时复盘会话与状态。
-- 可演进：后续 s08/s09 等可在此基础上实现后台执行、团队协作、收件箱协议等更复杂流程。
+- 可观测性：任务看板作为共享真相来源；结合 s06 的转录机制，能够在调试时
+  复盘会话与状态。
+- 可演进：后续 s08/s09 等可在此基础上实现后台执行、团队协作、收件箱协议
+  等更复杂流程。
 
 Tasks persist as JSON files in .tasks/ so they survive context compression.
 Each task has a dependency graph (blockedBy/blocks).
@@ -79,8 +87,9 @@ from pathlib import Path
 
 from anthropic import Anthropic
 from dotenv import load_dotenv
+import httpx
 
-load_dotenv(override=True)
+load_dotenv()
 
 if os.getenv("ANTHROPIC_BASE_URL"):
     os.environ.pop("ANTHROPIC_AUTH_TOKEN", None)
@@ -89,6 +98,9 @@ WORKDIR = Path.cwd()
 client = Anthropic(base_url=os.getenv("ANTHROPIC_BASE_URL"))
 MODEL = os.environ["MODEL_ID"]
 TASKS_DIR = WORKDIR / ".tasks"
+BASE_URL = os.getenv("ANTHROPIC_BASE_URL", "")
+API_KEY = os.getenv("OPENAI_API_KEY") or os.getenv("ANTHROPIC_API_KEY", "")
+OPENAI_COMPAT = "/chat/completions" in BASE_URL
 
 SYSTEM = f"You are a coding agent at {WORKDIR}. Use task tools to plan and track work."
 
@@ -256,27 +268,74 @@ TOOLS = [
      "input_schema": {"type": "object", "properties": {"task_id": {"type": "integer"}}, "required": ["task_id"]}},
 ]
 
+def openai_tools():
+    tools = []
+    for t in TOOLS:
+        tools.append({
+            "type": "function",
+            "function": {
+                "name": t["name"],
+                "description": t["description"],
+                "parameters": t["input_schema"],
+            },
+        })
+    return tools
+
+def chat_completions_create(messages: list) -> dict:
+    auth_header = os.getenv("OPENAI_AUTH_HEADER", "Authorization")
+    headers = {auth_header: f"Bearer {API_KEY}", "Content-Type": "application/json"}
+    payload = {"model": MODEL, "messages": messages, "tools": openai_tools(), "tool_choice": "auto", "temperature": 0}
+    with httpx.Client(timeout=120) as c:
+        r = c.post(BASE_URL, headers=headers, json=payload)
+    r.raise_for_status()
+    return r.json()
+
 
 def agent_loop(messages: list):
-    while True:
-        response = client.messages.create(
-            model=MODEL, system=SYSTEM, messages=messages,
-            tools=TOOLS, max_tokens=8000,
-        )
-        messages.append({"role": "assistant", "content": response.content})
-        if response.stop_reason != "tool_use":
-            return
-        results = []
-        for block in response.content:
-            if block.type == "tool_use":
-                handler = TOOL_HANDLERS.get(block.name)
+    if OPENAI_COMPAT:
+        messages.insert(0, {"role": "system", "content": SYSTEM})
+        while True:
+            data = chat_completions_create(messages)
+            msg = data["choices"][0]["message"]
+            tool_calls = msg.get("tool_calls", [])
+            assistant_message = {"role": "assistant"}
+            if msg.get("content") is not None:
+                assistant_message["content"] = msg["content"]
+            if tool_calls:
+                assistant_message["tool_calls"] = tool_calls
+            messages.append(assistant_message)
+            if not tool_calls:
+                return
+            for tc in tool_calls:
+                name = tc["function"]["name"]
+                args = json.loads(tc["function"].get("arguments", "{}"))
+                handler = TOOL_HANDLERS.get(name)
                 try:
-                    output = handler(**block.input) if handler else f"Unknown tool: {block.name}"
+                    output = handler(**args) if handler else f"Unknown tool: {name}"
                 except Exception as e:
                     output = f"Error: {e}"
-                print(f"> {block.name}: {str(output)[:200]}")
-                results.append({"type": "tool_result", "tool_use_id": block.id, "content": str(output)})
-        messages.append({"role": "user", "content": results})
+                print(f"> {name}: {str(output)[:200]}")
+                messages.append({"role": "tool", "tool_call_id": tc["id"], "content": str(output)})
+    else:
+        while True:
+            response = client.messages.create(
+                model=MODEL, system=SYSTEM, messages=messages,
+                tools=TOOLS, max_tokens=8000,
+            )
+            messages.append({"role": "assistant", "content": response.content})
+            if response.stop_reason != "tool_use":
+                return
+            results = []
+            for block in response.content:
+                if block.type == "tool_use":
+                    handler = TOOL_HANDLERS.get(block.name)
+                    try:
+                        output = handler(**block.input) if handler else f"Unknown tool: {block.name}"
+                    except Exception as e:
+                        output = f"Error: {e}"
+                    print(f"> {block.name}: {str(output)[:200]}")
+                    results.append({"type": "tool_result", "tool_use_id": block.id, "content": str(output)})
+            messages.append({"role": "user", "content": results})
 
 
 if __name__ == "__main__":

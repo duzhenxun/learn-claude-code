@@ -80,12 +80,14 @@ Key insight: "Don't put everything in the system prompt. Load on demand."
 import os
 import re
 import subprocess
+import json
 from pathlib import Path
+import httpx
 
 from anthropic import Anthropic
 from dotenv import load_dotenv
 
-load_dotenv(override=True)
+load_dotenv()
 
 if os.getenv("ANTHROPIC_BASE_URL"):
     os.environ.pop("ANTHROPIC_AUTH_TOKEN", None)
@@ -94,6 +96,9 @@ WORKDIR = Path.cwd()
 client = Anthropic(base_url=os.getenv("ANTHROPIC_BASE_URL"))
 MODEL = os.environ["MODEL_ID"]
 SKILLS_DIR = WORKDIR / ".skills"
+BASE_URL = os.getenv("ANTHROPIC_BASE_URL", "")
+API_KEY = os.getenv("OPENAI_API_KEY") or os.getenv("ANTHROPIC_API_KEY", "")
+OPENAI_COMPAT = "/chat/completions" in BASE_URL
 
 
 # -- SkillLoader: parse .skills/*.md files with YAML frontmatter --
@@ -226,27 +231,77 @@ TOOLS = [
      "input_schema": {"type": "object", "properties": {"name": {"type": "string", "description": "Skill name to load"}}, "required": ["name"]}},
 ]
 
+def openai_tools():
+    return [
+        {"type": "function", "function": {"name": "bash", "description": "Run a shell command.", "parameters": {"type": "object", "properties": {"command": {"type": "string"}}, "required": ["command"]}}},
+        {"type": "function", "function": {"name": "read_file", "description": "Read file contents.", "parameters": {"type": "object", "properties": {"path": {"type": "string"}, "limit": {"type": "integer"}}, "required": ["path"]}}},
+        {"type": "function", "function": {"name": "write_file", "description": "Write content to file.", "parameters": {"type": "object", "properties": {"path": {"type": "string"}, "content": {"type": "string"}}, "required": ["path", "content"]}}},
+        {"type": "function", "function": {"name": "edit_file", "description": "Replace exact text in file.", "parameters": {"type": "object", "properties": {"path": {"type": "string"}, "old_text": {"type": "string"}, "new_text": {"type": "string"}}, "required": ["path", "old_text", "new_text"]}}},
+        {"type": "function", "function": {"name": "load_skill", "description": "Load specialized knowledge by name.", "parameters": {"type": "object", "properties": {"name": {"type": "string"}}, "required": ["name"]}}},
+    ]
+
+def chat_completions_create(messages: list) -> dict:
+    auth_header = os.getenv("OPENAI_AUTH_HEADER", "Authorization")
+    headers = {auth_header: f"Bearer {API_KEY}", "Content-Type": "application/json"}
+    payload = {"model": MODEL, "messages": messages, "tools": openai_tools(), "tool_choice": "auto", "temperature": 0}
+    with httpx.Client(timeout=120) as c:
+        r = c.post(BASE_URL, headers=headers, json=payload)
+    r.raise_for_status()
+    return r.json()
+
 
 def agent_loop(messages: list):
-    while True:
-        response = client.messages.create(
-            model=MODEL, system=SYSTEM, messages=messages,
-            tools=TOOLS, max_tokens=8000,
-        )
-        messages.append({"role": "assistant", "content": response.content})
-        if response.stop_reason != "tool_use":
-            return
-        results = []
-        for block in response.content:
-            if block.type == "tool_use":
-                handler = TOOL_HANDLERS.get(block.name)
-                try:
-                    output = handler(**block.input) if handler else f"Unknown tool: {block.name}"
-                except Exception as e:
-                    output = f"Error: {e}"
-                print(f"> {block.name}: {str(output)[:200]}")
-                results.append({"type": "tool_result", "tool_use_id": block.id, "content": str(output)})
-        messages.append({"role": "user", "content": results})
+    if OPENAI_COMPAT:
+        messages.insert(0, {"role": "system", "content": SYSTEM})
+        while True:
+            data = chat_completions_create(messages)
+            msg = data["choices"][0]["message"]
+            tool_calls = msg.get("tool_calls", [])
+            assistant_message = {"role": "assistant"}
+            if msg.get("content") is not None:
+                assistant_message["content"] = msg["content"]
+            if tool_calls:
+                assistant_message["tool_calls"] = tool_calls
+            messages.append(assistant_message)
+            if not tool_calls:
+                return
+            for tc in tool_calls:
+                name = tc["function"]["name"]
+                args = json.loads(tc["function"].get("arguments", "{}"))
+                if name == "bash":
+                    output = run_bash(args.get("command", ""))
+                elif name == "read_file":
+                    output = run_read(args.get("path", ""), args.get("limit"))
+                elif name == "write_file":
+                    output = run_write(args.get("path", ""), args.get("content", ""))
+                elif name == "edit_file":
+                    output = run_edit(args.get("path", ""), args.get("old_text", ""), args.get("new_text", ""))
+                elif name == "load_skill":
+                    output = SKILL_LOADER.get_content(args.get("name", ""))
+                else:
+                    output = f"Unknown tool: {name}"
+                print(f"> {name}: {str(output)[:200]}")
+                messages.append({"role": "tool", "tool_call_id": tc["id"], "content": str(output)})
+    else:
+        while True:
+            response = client.messages.create(
+                model=MODEL, system=SYSTEM, messages=messages,
+                tools=TOOLS, max_tokens=8000,
+            )
+            messages.append({"role": "assistant", "content": response.content})
+            if response.stop_reason != "tool_use":
+                return
+            results = []
+            for block in response.content:
+                if block.type == "tool_use":
+                    handler = TOOL_HANDLERS.get(block.name)
+                    try:
+                        output = handler(**block.input) if handler else f"Unknown tool: {block.name}"
+                    except Exception as e:
+                        output = f"Error: {e}"
+                    print(f"> {block.name}: {str(output)[:200]}")
+                    results.append({"type": "tool_result", "tool_use_id": block.id, "content": str(output)})
+            messages.append({"role": "user", "content": results})
 
 
 if __name__ == "__main__":

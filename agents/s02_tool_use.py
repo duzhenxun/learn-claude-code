@@ -72,8 +72,9 @@ BASE_URL = os.getenv("ANTHROPIC_BASE_URL", "")
 API_KEY = os.getenv("OPENAI_API_KEY") or os.getenv("ANTHROPIC_API_KEY", "")
 OPENAI_COMPAT = "/chat/completions" in BASE_URL
 
-SYSTEM = f"You are a coding agent at {WORKDIR}. Use tools to solve tasks. Act, don't explain."
+## print("API_KEY:", API_KEY, "OPENAI_COMPAT:", OPENAI_COMPAT)
 
+SYSTEM = f"You are a coding agent at {WORKDIR}. Use tools to solve tasks. Act, don't explain."
 
 def safe_path(p: str) -> Path:
     path = (WORKDIR / p).resolve()
@@ -172,6 +173,9 @@ def openai_tools():
 def chat_completions_create(messages: list) -> dict:
     auth_header = os.getenv("OPENAI_AUTH_HEADER", "Authorization")
     headers = {auth_header: f"Bearer {API_KEY}", "Content-Type": "application/json"}
+
+    print(headers)
+    
     payload = {
         "model": MODEL,
         "messages": messages,
@@ -179,6 +183,9 @@ def chat_completions_create(messages: list) -> dict:
         "tool_choice": "auto",
         "temperature": 0,
     }
+   ##print("payload",payload)
+      
+
     with httpx.Client(timeout=120) as c:
         r = c.post(BASE_URL, headers=headers, json=payload)
     r.raise_for_status()

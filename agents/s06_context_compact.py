@@ -97,11 +97,12 @@ import os
 import subprocess
 import time
 from pathlib import Path
+import httpx
 
 from anthropic import Anthropic
 from dotenv import load_dotenv
 
-load_dotenv(override=True)
+load_dotenv()
 
 if os.getenv("ANTHROPIC_BASE_URL"):
     os.environ.pop("ANTHROPIC_AUTH_TOKEN", None)
@@ -109,6 +110,9 @@ if os.getenv("ANTHROPIC_BASE_URL"):
 WORKDIR = Path.cwd()
 client = Anthropic(base_url=os.getenv("ANTHROPIC_BASE_URL"))
 MODEL = os.environ["MODEL_ID"]
+BASE_URL = os.getenv("ANTHROPIC_BASE_URL", "")
+API_KEY = os.getenv("OPENAI_API_KEY") or os.getenv("ANTHROPIC_API_KEY", "")
+OPENAI_COMPAT = "/chat/completions" in BASE_URL
 
 SYSTEM = f"You are a coding agent at {WORKDIR}. Use tools to solve tasks."
 
@@ -249,42 +253,98 @@ TOOLS = [
      "input_schema": {"type": "object", "properties": {"focus": {"type": "string", "description": "What to preserve in the summary"}}}},
 ]
 
+def openai_tools():
+    tools = []
+    for t in TOOLS:
+        tools.append({
+            "type": "function",
+            "function": {
+                "name": t["name"],
+                "description": t["description"],
+                "parameters": t["input_schema"],
+            },
+        })
+    return tools
+
+def chat_completions_create(messages: list) -> dict:
+    auth_header = os.getenv("OPENAI_AUTH_HEADER", "Authorization")
+    headers = {auth_header: f"Bearer {API_KEY}", "Content-Type": "application/json"}
+    payload = {"model": MODEL, "messages": messages, "tools": openai_tools(), "tool_choice": "auto", "temperature": 0}
+    with httpx.Client(timeout=120) as c:
+        r = c.post(BASE_URL, headers=headers, json=payload)
+    r.raise_for_status()
+    return r.json()
+
 
 def agent_loop(messages: list):
-    while True:
-        # Layer 1: micro_compact before each LLM call
-        micro_compact(messages)
-        # Layer 2: auto_compact if token estimate exceeds threshold
-        if estimate_tokens(messages) > THRESHOLD:
-            print("[auto_compact triggered]")
-            messages[:] = auto_compact(messages)
-        response = client.messages.create(
-            model=MODEL, system=SYSTEM, messages=messages,
-            tools=TOOLS, max_tokens=8000,
-        )
-        messages.append({"role": "assistant", "content": response.content})
-        if response.stop_reason != "tool_use":
-            return
-        results = []
-        manual_compact = False
-        for block in response.content:
-            if block.type == "tool_use":
-                if block.name == "compact":
+    if OPENAI_COMPAT:
+        messages.insert(0, {"role": "system", "content": SYSTEM})
+        while True:
+            micro_compact(messages)
+            if estimate_tokens(messages) > THRESHOLD:
+                print("[auto_compact triggered]")
+                messages[:] = auto_compact(messages)
+            data = chat_completions_create(messages)
+            msg = data["choices"][0]["message"]
+            tool_calls = msg.get("tool_calls", [])
+            assistant_message = {"role": "assistant"}
+            if msg.get("content") is not None:
+                assistant_message["content"] = msg["content"]
+            if tool_calls:
+                assistant_message["tool_calls"] = tool_calls
+            messages.append(assistant_message)
+            if not tool_calls:
+                return
+            manual_compact = False
+            for tc in tool_calls:
+                name = tc["function"]["name"]
+                args = json.loads(tc["function"].get("arguments", "{}"))
+                if name == "compact":
                     manual_compact = True
                     output = "Compressing..."
                 else:
-                    handler = TOOL_HANDLERS.get(block.name)
+                    handler = TOOL_HANDLERS.get(name)
                     try:
-                        output = handler(**block.input) if handler else f"Unknown tool: {block.name}"
+                        output = handler(**args) if handler else f"Unknown tool: {name}"
                     except Exception as e:
                         output = f"Error: {e}"
-                print(f"> {block.name}: {str(output)[:200]}")
-                results.append({"type": "tool_result", "tool_use_id": block.id, "content": str(output)})
-        messages.append({"role": "user", "content": results})
-        # Layer 3: manual compact triggered by the compact tool
-        if manual_compact:
-            print("[manual compact]")
-            messages[:] = auto_compact(messages)
+                print(f"> {name}: {str(output)[:200]}")
+                messages.append({"role": "tool", "tool_call_id": tc["id"], "content": str(output)})
+            if manual_compact:
+                print("[manual compact]")
+                messages[:] = auto_compact(messages)
+    else:
+        while True:
+            micro_compact(messages)
+            if estimate_tokens(messages) > THRESHOLD:
+                print("[auto_compact triggered]")
+                messages[:] = auto_compact(messages)
+            response = client.messages.create(
+                model=MODEL, system=SYSTEM, messages=messages,
+                tools=TOOLS, max_tokens=8000,
+            )
+            messages.append({"role": "assistant", "content": response.content})
+            if response.stop_reason != "tool_use":
+                return
+            results = []
+            manual_compact = False
+            for block in response.content:
+                if block.type == "tool_use":
+                    if block.name == "compact":
+                        manual_compact = True
+                        output = "Compressing..."
+                    else:
+                        handler = TOOL_HANDLERS.get(block.name)
+                        try:
+                            output = handler(**block.input) if handler else f"Unknown tool: {block.name}"
+                        except Exception as e:
+                            output = f"Error: {e}"
+                    print(f"> {block.name}: {str(output)[:200]}")
+                    results.append({"type": "tool_result", "tool_use_id": block.id, "content": str(output)})
+            messages.append({"role": "user", "content": results})
+            if manual_compact:
+                print("[manual compact]")
+                messages[:] = auto_compact(messages)
 
 
 if __name__ == "__main__":

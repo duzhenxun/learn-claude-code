@@ -51,12 +51,14 @@ Key insight: "Process isolation gives context isolation for free."
 
 import os
 import subprocess
+import json
 from pathlib import Path
+import httpx
 
 from anthropic import Anthropic
 from dotenv import load_dotenv
 
-load_dotenv(override=True)
+load_dotenv()
 
 if os.getenv("ANTHROPIC_BASE_URL"):
     os.environ.pop("ANTHROPIC_AUTH_TOKEN", None)
@@ -64,6 +66,9 @@ if os.getenv("ANTHROPIC_BASE_URL"):
 WORKDIR = Path.cwd()
 client = Anthropic(base_url=os.getenv("ANTHROPIC_BASE_URL"))
 MODEL = os.environ["MODEL_ID"]
+BASE_URL = os.getenv("ANTHROPIC_BASE_URL", "")
+API_KEY = os.getenv("OPENAI_API_KEY") or os.getenv("ANTHROPIC_API_KEY", "")
+OPENAI_COMPAT = "/chat/completions" in BASE_URL
 
 SYSTEM = f"You are a coding agent at {WORKDIR}. Use the task tool to delegate exploration or subtasks."
 SUBAGENT_SYSTEM = f"You are a coding subagent at {WORKDIR}. Complete the given task, then summarize your findings."
@@ -137,6 +142,27 @@ CHILD_TOOLS = [
      "input_schema": {"type": "object", "properties": {"path": {"type": "string"}, "old_text": {"type": "string"}, "new_text": {"type": "string"}}, "required": ["path", "old_text", "new_text"]}},
 ]
 
+def openai_child_tools():
+    return [
+        {"type": "function", "function": {"name": "bash", "description": "Run a shell command.", "parameters": {"type": "object", "properties": {"command": {"type": "string"}}, "required": ["command"]}}},
+        {"type": "function", "function": {"name": "read_file", "description": "Read file contents.", "parameters": {"type": "object", "properties": {"path": {"type": "string"}, "limit": {"type": "integer"}}, "required": ["path"]}}},
+        {"type": "function", "function": {"name": "write_file", "description": "Write content to file.", "parameters": {"type": "object", "properties": {"path": {"type": "string"}, "content": {"type": "string"}}, "required": ["path", "content"]}}},
+        {"type": "function", "function": {"name": "edit_file", "description": "Replace exact text in file.", "parameters": {"type": "object", "properties": {"path": {"type": "string"}, "old_text": {"type": "string"}, "new_text": {"type": "string"}}, "required": ["path", "old_text", "new_text"]}}},
+    ]
+
+def openai_parent_tools():
+    return openai_child_tools() + [
+        {"type": "function", "function": {"name": "task", "description": "Spawn a subagent with fresh context.", "parameters": {"type": "object", "properties": {"prompt": {"type": "string"}, "description": {"type": "string"}}, "required": ["prompt"]}}}
+    ]
+
+def chat_completions_create(messages: list, tools: list) -> dict:
+    auth_header = os.getenv("OPENAI_AUTH_HEADER", "Authorization")
+    headers = {auth_header: f"Bearer {API_KEY}", "Content-Type": "application/json"}
+    payload = {"model": MODEL, "messages": messages, "tools": tools, "tool_choice": "auto", "temperature": 0}
+    with httpx.Client(timeout=120) as c:
+        r = c.post(BASE_URL, headers=headers, json=payload)
+    r.raise_for_status()
+    return r.json()
 
 # -- Subagent: fresh context, filtered tools, summary-only return --
 def run_subagent(prompt: str) -> str:
@@ -159,6 +185,36 @@ def run_subagent(prompt: str) -> str:
     # Only the final text returns to the parent -- child context is discarded
     return "".join(b.text for b in response.content if hasattr(b, "text")) or "(no summary)"
 
+def run_subagent_openai(prompt: str) -> str:
+    sub_messages = [{"role": "system", "content": SUBAGENT_SYSTEM}, {"role": "user", "content": prompt}]
+    for _ in range(30):
+        data = chat_completions_create(sub_messages, openai_child_tools())
+        msg = data["choices"][0]["message"]
+        tool_calls = msg.get("tool_calls", [])
+        assistant_message = {"role": "assistant"}
+        if msg.get("content") is not None:
+            assistant_message["content"] = msg["content"]
+        if tool_calls:
+            assistant_message["tool_calls"] = tool_calls
+        sub_messages.append(assistant_message)
+        if not tool_calls:
+            text = msg.get("content", "")
+            return text or "(no summary)"
+        for tc in tool_calls:
+            name = tc["function"]["name"]
+            args = json.loads(tc["function"].get("arguments", "{}"))
+            if name == "bash":
+                output = run_bash(args.get("command", ""))
+            elif name == "read_file":
+                output = run_read(args.get("path", ""), args.get("limit"))
+            elif name == "write_file":
+                output = run_write(args.get("path", ""), args.get("content", ""))
+            elif name == "edit_file":
+                output = run_edit(args.get("path", ""), args.get("old_text", ""), args.get("new_text", ""))
+            else:
+                output = f"Unknown tool: {name}"
+            sub_messages.append({"role": "tool", "tool_call_id": tc["id"], "content": str(output)[:50000]})
+    return "(no summary)"
 
 # -- Parent tools: base tools + task dispatcher --
 PARENT_TOOLS = CHILD_TOOLS + [
@@ -168,27 +224,61 @@ PARENT_TOOLS = CHILD_TOOLS + [
 
 
 def agent_loop(messages: list):
-    while True:
-        response = client.messages.create(
-            model=MODEL, system=SYSTEM, messages=messages,
-            tools=PARENT_TOOLS, max_tokens=8000,
-        )
-        messages.append({"role": "assistant", "content": response.content})
-        if response.stop_reason != "tool_use":
-            return
-        results = []
-        for block in response.content:
-            if block.type == "tool_use":
-                if block.name == "task":
-                    desc = block.input.get("description", "subtask")
-                    print(f"> task ({desc}): {block.input['prompt'][:80]}")
-                    output = run_subagent(block.input["prompt"])
+    if OPENAI_COMPAT:
+        messages.insert(0, {"role": "system", "content": SYSTEM})
+        while True:
+            data = chat_completions_create(messages, openai_parent_tools())
+            msg = data["choices"][0]["message"]
+            tool_calls = msg.get("tool_calls", [])
+            assistant_message = {"role": "assistant"}
+            if msg.get("content") is not None:
+                assistant_message["content"] = msg["content"]
+            if tool_calls:
+                assistant_message["tool_calls"] = tool_calls
+            messages.append(assistant_message)
+            if not tool_calls:
+                return
+            for tc in tool_calls:
+                name = tc["function"]["name"]
+                args = json.loads(tc["function"].get("arguments", "{}"))
+                if name == "task":
+                    desc = args.get("description", "subtask")
+                    print(f"> task ({desc}): {args.get('prompt','')[:80]}")
+                    output = run_subagent_openai(args.get("prompt", ""))
+                elif name == "bash":
+                    output = run_bash(args.get("command", ""))
+                elif name == "read_file":
+                    output = run_read(args.get("path", ""), args.get("limit"))
+                elif name == "write_file":
+                    output = run_write(args.get("path", ""), args.get("content", ""))
+                elif name == "edit_file":
+                    output = run_edit(args.get("path", ""), args.get("old_text", ""), args.get("new_text", ""))
                 else:
-                    handler = TOOL_HANDLERS.get(block.name)
-                    output = handler(**block.input) if handler else f"Unknown tool: {block.name}"
+                    output = f"Unknown tool: {name}"
                 print(f"  {str(output)[:200]}")
-                results.append({"type": "tool_result", "tool_use_id": block.id, "content": str(output)})
-        messages.append({"role": "user", "content": results})
+                messages.append({"role": "tool", "tool_call_id": tc["id"], "content": str(output)})
+    else:
+        while True:
+            response = client.messages.create(
+                model=MODEL, system=SYSTEM, messages=messages,
+                tools=PARENT_TOOLS, max_tokens=8000,
+            )
+            messages.append({"role": "assistant", "content": response.content})
+            if response.stop_reason != "tool_use":
+                return
+            results = []
+            for block in response.content:
+                if block.type == "tool_use":
+                    if block.name == "task":
+                        desc = block.input.get("description", "subtask")
+                        print(f"> task ({desc}): {block.input['prompt'][:80]}")
+                        output = run_subagent(block.input["prompt"])
+                    else:
+                        handler = TOOL_HANDLERS.get(block.name)
+                        output = handler(**block.input) if handler else f"Unknown tool: {block.name}"
+                    print(f"  {str(output)[:200]}")
+                    results.append({"type": "tool_result", "tool_use_id": block.id, "content": str(output)})
+            messages.append({"role": "user", "content": results})
 
 
 if __name__ == "__main__":

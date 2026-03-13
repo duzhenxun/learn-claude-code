@@ -57,23 +57,12 @@ import json
 from pathlib import Path
 import httpx
 
-from anthropic import Anthropic
-from dotenv import load_dotenv
-
-load_dotenv()
-
-if os.getenv("ANTHROPIC_BASE_URL"):
-    os.environ.pop("ANTHROPIC_AUTH_TOKEN", None)
+MODEL = os.getenv("MODEL_ID")
+BASE_URL = os.getenv("OPENAI_BASE_URL")
+API_KEY = os.getenv("OPENAI_API_KEY")
+AUTH_HEADER_NAME = os.getenv("OPENAI_AUTH_HEADER")
 
 WORKDIR = Path.cwd()
-client = Anthropic(base_url=os.getenv("ANTHROPIC_BASE_URL"))
-MODEL = os.environ["MODEL_ID"]
-BASE_URL = os.getenv("ANTHROPIC_BASE_URL", "")
-API_KEY = os.getenv("OPENAI_API_KEY") or os.getenv("ANTHROPIC_API_KEY", "")
-OPENAI_COMPAT = "/chat/completions" in BASE_URL
-
-## print("API_KEY:", API_KEY, "OPENAI_COMPAT:", OPENAI_COMPAT)
-
 SYSTEM = f"You are a coding agent at {WORKDIR}. Use tools to solve tasks. Act, don't explain."
 
 def safe_path(p: str) -> Path:
@@ -170,84 +159,65 @@ def openai_tools():
     ]
 
 
-def chat_completions_create(messages: list) -> dict:
-    auth_header = os.getenv("OPENAI_AUTH_HEADER", "Authorization")
-    headers = {auth_header: f"Bearer {API_KEY}", "Content-Type": "application/json"}
-
-    print(headers)
-    
+def chat_completions_create(messages: list, *, model: str, base_url: str, api_key: str, auth_header_name: str) -> dict:
+    headers = {auth_header_name: f"Bearer {api_key}", "Content-Type": "application/json"}
     payload = {
-        "model": MODEL,
+        "model": model,
         "messages": messages,
         "tools": openai_tools(),
         "tool_choice": "auto",
         "temperature": 0,
     }
-   ##print("payload",payload)
-      
-
     with httpx.Client(timeout=120) as c:
-        r = c.post(BASE_URL, headers=headers, json=payload)
+        r = c.post(base_url, headers=headers, json=payload)
     r.raise_for_status()
     return r.json()
 
 
 def agent_loop(messages: list):
     while True:
-        response = client.messages.create(
-            model=MODEL, system=SYSTEM, messages=messages,
-            tools=TOOLS, max_tokens=8000,
+        data = chat_completions_create(
+            messages,
+            model=MODEL,
+            base_url=BASE_URL,
+            api_key=API_KEY,
+            auth_header_name=AUTH_HEADER_NAME or "Authorization",
         )
-        messages.append({"role": "assistant", "content": response.content})
-        if response.stop_reason != "tool_use":
-            return
-        results = []
-        for block in response.content:
-            if block.type == "tool_use":
-                handler = TOOL_HANDLERS.get(block.name)
-                output = handler(**block.input) if handler else f"Unknown tool: {block.name}"
-                print(f"> {block.name}: {output[:200]}")
-                results.append({"type": "tool_result", "tool_use_id": block.id, "content": output})
-        messages.append({"role": "user", "content": results})
-
-
-def agent_loop_openai(messages: list):
-    while True:
-        data = chat_completions_create(messages)
         msg = data["choices"][0]["message"]
         tool_calls = msg.get("tool_calls", [])
+
         assistant_message = {"role": "assistant"}
         if msg.get("content") is not None:
             assistant_message["content"] = msg["content"]
         if tool_calls:
             assistant_message["tool_calls"] = tool_calls
         messages.append(assistant_message)
+
         if not tool_calls:
             text = msg.get("content", "")
             if text:
                 print(text)
             return
+
         for tc in tool_calls:
             name = tc["function"]["name"]
             args = json.loads(tc["function"].get("arguments", "{}"))
-            if name == "bash":
-                output = run_bash(args.get("command", ""))
-            elif name == "read_file":
-                output = run_read(args.get("path", ""), args.get("limit"))
-            elif name == "write_file":
-                output = run_write(args.get("path", ""), args.get("content", ""))
-            elif name == "edit_file":
-                output = run_edit(args.get("path", ""), args.get("old_text", ""), args.get("new_text", ""))
+            handler = TOOL_HANDLERS.get(name)
+            if handler:
+                output = handler(**args)
             else:
                 output = f"Unknown tool: {name}"
             print(f"> {name}: {str(output)[:200]}")
-            messages.append({"role": "tool", "tool_call_id": tc["id"], "content": output})
+            messages.append({
+                "role": "tool",
+                "tool_call_id": tc["id"],
+                "content": output,
+            })
 
 
 if __name__ == "__main__":
     history = []
-    if OPENAI_COMPAT:
-        history.append({"role": "system", "content": SYSTEM})
+    history.append({"role": "system", "content": SYSTEM})
     while True:
         try:
             query = input("\033[36ms02 >> \033[0m")
@@ -255,14 +225,9 @@ if __name__ == "__main__":
             break
         if query.strip().lower() in ("q", "exit", ""):
             break
-        if OPENAI_COMPAT:
-            history.append({"role": "user", "content": query})
-            try:
-                agent_loop_openai(history)
-            except Exception as e:
-                print(f"Error: {e}")
-            print()
-        else:
-            history.append({"role": "user", "content": query})
+        history.append({"role": "user", "content": query})
+        try:
             agent_loop(history)
-            print()
+        except Exception as e:
+            print(f"Error: {e}")
+        print()

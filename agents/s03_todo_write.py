@@ -65,22 +65,14 @@ import os
 import subprocess
 import json
 from pathlib import Path
-
-from anthropic import Anthropic
-from dotenv import load_dotenv
 import httpx
 
-load_dotenv()
-
-if os.getenv("ANTHROPIC_BASE_URL"):
-    os.environ.pop("ANTHROPIC_AUTH_TOKEN", None)
+MODEL = os.getenv("MODEL_ID")
+BASE_URL = os.getenv("OPENAI_BASE_URL")
+API_KEY = os.getenv("OPENAI_API_KEY")
+AUTH_HEADER_NAME = os.getenv("OPENAI_AUTH_HEADER")
 
 WORKDIR = Path.cwd()
-client = Anthropic(base_url=os.getenv("ANTHROPIC_BASE_URL"))
-MODEL = os.environ["MODEL_ID"]
-BASE_URL = os.getenv("ANTHROPIC_BASE_URL", "")
-API_KEY = os.getenv("OPENAI_API_KEY") or os.getenv("ANTHROPIC_API_KEY", "")
-OPENAI_COMPAT = "/chat/completions" in BASE_URL
 
 SYSTEM = f"""You are a coding agent at {WORKDIR}.
 Use the todo tool to plan multi-step tasks. Mark in_progress before starting, completed when done.
@@ -238,19 +230,17 @@ def openai_tools():
         }},
     ]
 
-def chat_completions_create(messages: list) -> dict:
-    auth_header = os.getenv("OPENAI_AUTH_HEADER", "Authorization")
-    headers = {auth_header: f"Bearer {API_KEY}", "Content-Type": "application/json"}
+def chat_completions_create(messages: list, *, model: str, base_url: str, api_key: str, auth_header_name: str) -> dict:
+    headers = {auth_header_name: f"Bearer {api_key}", "Content-Type": "application/json"}
     payload = {
-        "model": MODEL,
+        "model": model,
         "messages": messages,
         "tools": openai_tools(),
         "tool_choice": "auto",
         "temperature": 0,
     }
-    print(messages)
     with httpx.Client(timeout=120) as c:
-        r = c.post(BASE_URL, headers=headers, json=payload)
+        r = c.post(base_url, headers=headers, json=payload)
     r.raise_for_status()
     return r.json()
 
@@ -259,81 +249,65 @@ def chat_completions_create(messages: list) -> dict:
 def agent_loop(messages: list):
     rounds_since_todo = 0
     while True:
-        # Nag reminder: if 3+ rounds without a todo update, inject reminder
         if rounds_since_todo >= 3 and messages:
             last = messages[-1]
-            if last["role"] == "user" and isinstance(last.get("content"), list):
-                last["content"].insert(0, {"type": "text", "text": "<reminder>Update your todos.</reminder>"})
-        response = client.messages.create(
-            model=MODEL, system=SYSTEM, messages=messages,
-            tools=TOOLS, max_tokens=8000,
-        )
-        messages.append({"role": "assistant", "content": response.content})
-        if response.stop_reason != "tool_use":
-            return
-        results = []
-        used_todo = False
-        for block in response.content:
-            if block.type == "tool_use":
-                handler = TOOL_HANDLERS.get(block.name)
-                try:
-                    output = handler(**block.input) if handler else f"Unknown tool: {block.name}"
-                except Exception as e:
-                    output = f"Error: {e}"
-                print(f"> {block.name}: {str(output)[:200]}")
-                results.append({"type": "tool_result", "tool_use_id": block.id, "content": str(output)})
-                if block.name == "todo":
-                    used_todo = True
-        rounds_since_todo = 0 if used_todo else rounds_since_todo + 1
-        messages.append({"role": "user", "content": results})
+            if last.get("role") == "user":
+                content = last.get("content", "")
+                if isinstance(content, list):
+                    content.insert(0, {"type": "text", "text": "<reminder>Update your todos.</reminder>"})
+                elif isinstance(content, str):
+                    last["content"] = f"<reminder>Update your todos.</reminder>\n{content}"
 
-def agent_loop_openai(messages: list):
-    rounds_since_todo = 0
-    while True:
-        if rounds_since_todo >= 3 and messages:
-            last = messages[-1]
-            if last.get("role") == "user" and isinstance(last.get("content"), list):
-                last["content"].insert(0, {"type": "text", "text": "<reminder>Update your todos.</reminder>"})
-        data = chat_completions_create(messages)
+        data = chat_completions_create(
+            messages,
+            model=MODEL,
+            base_url=BASE_URL,
+            api_key=API_KEY,
+            auth_header_name=AUTH_HEADER_NAME or "Authorization",
+        )
         msg = data["choices"][0]["message"]
         tool_calls = msg.get("tool_calls", [])
+
         assistant_message = {"role": "assistant"}
         if msg.get("content") is not None:
             assistant_message["content"] = msg["content"]
         if tool_calls:
             assistant_message["tool_calls"] = tool_calls
         messages.append(assistant_message)
+
         if not tool_calls:
             text = msg.get("content", "")
             if text:
                 print(text)
             return
+
         used_todo = False
         for tc in tool_calls:
             name = tc["function"]["name"]
             args = json.loads(tc["function"].get("arguments", "{}"))
-            if name == "bash":
-                output = run_bash(args.get("command", ""))
-            elif name == "read_file":
-                output = run_read(args.get("path", ""), args.get("limit"))
-            elif name == "write_file":
-                output = run_write(args.get("path", ""), args.get("content", ""))
-            elif name == "edit_file":
-                output = run_edit(args.get("path", ""), args.get("old_text", ""), args.get("new_text", ""))
-            elif name == "todo":
-                output = TODO.update(args.get("items", []))
-                used_todo = True
-            else:
-                output = f"Unknown tool: {name}"
+            print(f">>> {name}: {args}")
+            handler = TOOL_HANDLERS.get(name)
+            try:
+                if handler:
+                    output = handler(**args)
+                else:
+                    output = f"Unknown tool: {name}"
+            except Exception as e:
+                output = f"Error: {e}"
             print(f"> {name}: {str(output)[:200]}")
-            messages.append({"role": "tool", "tool_call_id": tc["id"], "content": output})
+            messages.append({
+                "role": "tool",
+                "tool_call_id": tc["id"],
+                "content": str(output),
+            })
+            if name == "todo":
+                used_todo = True
         rounds_since_todo = 0 if used_todo else rounds_since_todo + 1
 
 
 if __name__ == "__main__":
     history = []
-    if OPENAI_COMPAT:
-        history.append({"role": "system", "content": SYSTEM})
+    history.append({"role": "system", "content": SYSTEM})
     while True:
         try:
             query = input("\033[36ms03 >> \033[0m")
@@ -341,14 +315,9 @@ if __name__ == "__main__":
             break
         if query.strip().lower() in ("q", "exit", ""):
             break
-        if OPENAI_COMPAT:
-            history.append({"role": "user", "content": query})
-            try:
-                agent_loop_openai(history)
-            except Exception as e:
-                print(f"Error: {e}")
-            print()
-        else:
-            history.append({"role": "user", "content": query})
+        history.append({"role": "user", "content": query})
+        try:
             agent_loop(history)
-            print()
+        except Exception as e:
+            print(f"Error: {e}")
+        print()

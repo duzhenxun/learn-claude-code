@@ -106,21 +106,14 @@ import uuid
 from pathlib import Path
 import httpx
 
-from anthropic import Anthropic
-from dotenv import load_dotenv
-
-load_dotenv()
-if os.getenv("ANTHROPIC_BASE_URL"):
-    os.environ.pop("ANTHROPIC_AUTH_TOKEN", None)
+MODEL = os.getenv("MODEL_ID")
+BASE_URL = os.getenv("OPENAI_BASE_URL")
+API_KEY = os.getenv("OPENAI_API_KEY")
+AUTH_HEADER_NAME = os.getenv("OPENAI_AUTH_HEADER")
 
 WORKDIR = Path.cwd()
-client = Anthropic(base_url=os.getenv("ANTHROPIC_BASE_URL"))
-MODEL = os.environ["MODEL_ID"]
 TEAM_DIR = WORKDIR / ".team"
 INBOX_DIR = TEAM_DIR / "inbox"
-BASE_URL = os.getenv("ANTHROPIC_BASE_URL", "")
-API_KEY = os.getenv("OPENAI_API_KEY") or os.getenv("ANTHROPIC_API_KEY", "")
-OPENAI_COMPAT = "/chat/completions" in BASE_URL
 
 SYSTEM = f"You are a team lead at {WORKDIR}. Manage teammates with shutdown and plan approval protocols."
 
@@ -233,69 +226,42 @@ class TeammateManager:
             f"Submit plans via plan_approval before major work. "
             f"Respond to shutdown_request with shutdown_response."
         )
-        messages = [{"role": "user", "content": prompt}]
+        messages = [{'role': 'user', 'content': prompt}]
         tools = self._teammate_tools()
         should_exit = False
-        if OPENAI_COMPAT:
-            messages.insert(0, {"role": "system", "content": sys_prompt})
-            for _ in range(50):
-                inbox = BUS.read_inbox(name)
-                for msg in inbox:
-                    messages.append({"role": "user", "content": json.dumps(msg)})
-                if should_exit:
-                    break
-                data = _chat_completions_create(messages, _tools_to_openai(tools))
-                msg = data["choices"][0]["message"]
-                tool_calls = msg.get("tool_calls", [])
-                assistant_message = {"role": "assistant"}
-                if msg.get("content") is not None:
-                    assistant_message["content"] = msg["content"]
-                if tool_calls:
-                    assistant_message["tool_calls"] = tool_calls
-                messages.append(assistant_message)
-                if not tool_calls:
-                    break
-                for tc in tool_calls:
-                    name_fn = tc["function"]["name"]
-                    args = json.loads(tc["function"].get("arguments", "{}"))
-                    output = self._exec(name, name_fn, args)
-                    print(f"  [{name}] {name_fn}: {str(output)[:120]}")
-                    if name_fn == "shutdown_response" and args.get("approve"):
-                        should_exit = True
-                    messages.append({"role": "tool", "tool_call_id": tc["id"], "content": str(output)})
-        else:
-            for _ in range(50):
-                inbox = BUS.read_inbox(name)
-                for msg in inbox:
-                    messages.append({"role": "user", "content": json.dumps(msg)})
-                if should_exit:
-                    break
-                try:
-                    response = client.messages.create(
-                        model=MODEL,
-                        system=sys_prompt,
-                        messages=messages,
-                        tools=tools,
-                        max_tokens=8000,
-                    )
-                except Exception:
-                    break
-                messages.append({"role": "assistant", "content": response.content})
-                if response.stop_reason != "tool_use":
-                    break
-                results = []
-                for block in response.content:
-                    if block.type == "tool_use":
-                        output = self._exec(name, block.name, block.input)
-                        print(f"  [{name}] {block.name}: {str(output)[:120]}")
-                        results.append({
-                            "type": "tool_result",
-                            "tool_use_id": block.id,
-                            "content": str(output),
-                        })
-                        if block.name == "shutdown_response" and block.input.get("approve"):
-                            should_exit = True
-                messages.append({"role": "user", "content": results})
+        messages.insert(0, {'role': 'system', 'content': sys_prompt})
+        for _ in range(50):
+            inbox = BUS.read_inbox(name)
+            for msg in inbox:
+                messages.append({'role': 'user', 'content': json.dumps(msg)})
+            if should_exit:
+                break
+            data = _chat_completions_create(
+                messages,
+                model=MODEL,
+                base_url=BASE_URL,
+                api_key=API_KEY,
+                auth_header_name=AUTH_HEADER_NAME or 'Authorization',
+                tools=_tools_to_openai(tools)
+            )
+            msg = data['choices'][0]['message']
+            tool_calls = msg.get('tool_calls', [])
+            assistant_message = {'role': 'assistant'}
+            if msg.get('content') is not None:
+                assistant_message['content'] = msg['content']
+            if tool_calls:
+                assistant_message['tool_calls'] = tool_calls
+            messages.append(assistant_message)
+            if not tool_calls:
+                break
+            for tc in tool_calls:
+                name_fn = tc['function']['name']
+                args = json.loads(tc['function'].get('arguments', '{}'))
+                output = self._exec(name, name_fn, args)
+                print(f"  [{name}] {name_fn}: {str(output)[:120]}")
+                if name_fn == 'shutdown_response' and args.get('approve'):
+                    should_exit = True
+                messages.append({'role': 'tool', 'tool_call_id': tc['id'], 'content': str(output)})
         member = self._find_member(name)
         if member:
             member["status"] = "shutdown" if should_exit else "idle"
@@ -510,82 +476,60 @@ def _tools_to_openai(tools: list) -> list:
         out.append({"type": "function", "function": {"name": t["name"], "description": t["description"], "parameters": t["input_schema"]}})
     return out
 
-def _chat_completions_create(messages: list, tools: list) -> dict:
-    auth_header = os.getenv("OPENAI_AUTH_HEADER", "Authorization")
-    headers = {auth_header: f"Bearer {API_KEY}", "Content-Type": "application/json"}
-    payload = {"model": MODEL, "messages": messages, "tools": tools, "tool_choice": "auto", "temperature": 0}
+def _chat_completions_create(messages: list, *, model: str, base_url: str, api_key: str, auth_header_name: str, tools: list) -> dict:
+    headers = {auth_header_name: f"Bearer {api_key}", "Content-Type": "application/json"}
+    payload = {"model": model, "messages": messages, "tools": tools, "tool_choice": "auto", "temperature": 0}
     with httpx.Client(timeout=120) as c:
-        r = c.post(BASE_URL, headers=headers, json=payload)
+        r = c.post(base_url, headers=headers, json=payload)
     r.raise_for_status()
     return r.json()
 
 
 def agent_loop(messages: list):
-    if OPENAI_COMPAT:
-        messages.insert(0, {"role": "system", "content": SYSTEM})
-        while True:
-            inbox = BUS.read_inbox("lead")
-            if inbox:
-                messages.append({"role": "user", "content": f"<inbox>{json.dumps(inbox, indent=2)}</inbox>"})
-                messages.append({"role": "assistant", "content": "Noted inbox messages."})
-            data = _chat_completions_create(messages, _tools_to_openai(TOOLS))
-            msg = data["choices"][0]["message"]
-            tool_calls = msg.get("tool_calls", [])
-            assistant_message = {"role": "assistant"}
-            if msg.get("content") is not None:
-                assistant_message["content"] = msg["content"]
-            if tool_calls:
-                assistant_message["tool_calls"] = tool_calls
-            messages.append(assistant_message)
-            if not tool_calls:
-                return
-            for tc in tool_calls:
-                name_fn = tc["function"]["name"]
-                args = json.loads(tc["function"].get("arguments", "{}"))
-                handler = TOOL_HANDLERS.get(name_fn)
-                try:
-                    output = handler(**args) if handler else f"Unknown tool: {name_fn}"
-                except Exception as e:
-                    output = f"Error: {e}"
-                print(f"> {name_fn}: {str(output)[:200]}")
-                messages.append({"role": "tool", "tool_call_id": tc["id"], "content": str(output)})
-    else:
-        while True:
-            inbox = BUS.read_inbox("lead")
-            if inbox:
-                messages.append({
-                    "role": "user",
-                    "content": f"<inbox>{json.dumps(inbox, indent=2)}</inbox>",
-                })
-                messages.append({
-                    "role": "assistant",
-                    "content": "Noted inbox messages.",
-                })
-            response = client.messages.create(
-                model=MODEL,
-                system=SYSTEM,
-                messages=messages,
-                tools=TOOLS,
-                max_tokens=8000,
-            )
-            messages.append({"role": "assistant", "content": response.content})
-            if response.stop_reason != "tool_use":
-                return
-            results = []
-            for block in response.content:
-                if block.type == "tool_use":
-                    handler = TOOL_HANDLERS.get(block.name)
-                    try:
-                        output = handler(**block.input) if handler else f"Unknown tool: {block.name}"
-                    except Exception as e:
-                        output = f"Error: {e}"
-                    print(f"> {block.name}: {str(output)[:200]}")
-                    results.append({
-                        "type": "tool_result",
-                        "tool_use_id": block.id,
-                        "content": str(output),
-                    })
-            messages.append({"role": "user", "content": results})
+    messages.insert(0, {"role": "system", "content": SYSTEM})
+    while True:
+        inbox = BUS.read_inbox("lead")
+        if inbox:
+            messages.append({"role": "user", "content": f"<inbox>{json.dumps(inbox, indent=2)}</inbox>"})
+            messages.append({"role": "assistant", "content": "Noted inbox messages."})
+        data = _chat_completions_create(
+            messages,
+            model=MODEL,
+            base_url=BASE_URL,
+            api_key=API_KEY,
+            auth_header_name=AUTH_HEADER_NAME or "Authorization",
+            tools=_tools_to_openai(TOOLS),
+        )
+        msg = data["choices"][0]["message"]
+        tool_calls = msg.get("tool_calls", [])
+
+        assistant_message = {"role": "assistant"}
+        if msg.get("content") is not None:
+            assistant_message["content"] = msg["content"]
+        if tool_calls:
+            assistant_message["tool_calls"] = tool_calls
+        messages.append(assistant_message)
+
+        if not tool_calls:
+            return
+
+        for tc in tool_calls:
+            name_fn = tc["function"]["name"]
+            args = json.loads(tc["function"].get("arguments", "{}"))
+            handler = TOOL_HANDLERS.get(name_fn)
+            try:
+                if handler:
+                    output = handler(**args)
+                else:
+                    output = f"Unknown tool: {name_fn}"
+            except Exception as e:
+                output = f"Error: {e}"
+            print(f"> {name_fn}: {str(output)[:200]}")
+            messages.append({
+                "role": "tool",
+                "tool_call_id": tc["id"],
+                "content": str(output),
+            })
 
 
 if __name__ == "__main__":

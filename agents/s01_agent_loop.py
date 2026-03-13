@@ -70,21 +70,12 @@ policy, hooks, and lifecycle controls on top.
 import os
 import subprocess
 import json
-
-from anthropic import Anthropic
-from dotenv import load_dotenv
 import httpx
 
-load_dotenv()
-
-if os.getenv("ANTHROPIC_BASE_URL"):
-    os.environ.pop("ANTHROPIC_AUTH_TOKEN", None)
-
-client = Anthropic(base_url=os.getenv("ANTHROPIC_BASE_URL"))
-MODEL = os.environ["MODEL_ID"]
-BASE_URL = os.getenv("ANTHROPIC_BASE_URL", "")
-API_KEY = os.getenv("OPENAI_API_KEY") or os.getenv("ANTHROPIC_API_KEY", "")
-OPENAI_COMPAT = "/chat/completions" in BASE_URL
+MODEL = os.getenv("MODEL_ID")
+BASE_URL = os.getenv("OPENAI_BASE_URL")
+API_KEY = os.getenv("OPENAI_API_KEY")
+AUTH_HEADER_NAME = os.getenv("OPENAI_AUTH_HEADER")
 
 SYSTEM = f"You are a coding agent at {os.getcwd()}. Use bash to solve tasks. Act, don't explain."
 
@@ -127,53 +118,33 @@ def openai_tools():
     }]
 
 
-def chat_completions_create(messages: list) -> dict:
-    auth_header = os.getenv("OPENAI_AUTH_HEADER", "Authorization")
-    headers = {auth_header: f"Bearer {API_KEY}", "Content-Type": "application/json"}
+def chat_completions_create(messages: list, *, model: str, base_url: str, api_key: str, auth_header_name: str) -> dict:
+    headers = {auth_header_name: f"Bearer {api_key}", "Content-Type": "application/json"}
     payload = {
-        "model": MODEL,
+        "model": model,
         "messages": messages,
         "tools": openai_tools(),
         "tool_choice": "auto",
         "temperature": 0,
     }
     with httpx.Client(timeout=120) as c:
-        r = c.post(BASE_URL, headers=headers, json=payload)
+        r = c.post(base_url, headers=headers, json=payload)
     r.raise_for_status()
     return r.json()
 
 
-# -- The core pattern: a while loop that calls tools until the model stops --
 def agent_loop(messages: list):
     while True:
-        response = client.messages.create(
-            model=MODEL, system=SYSTEM, messages=messages,
-            tools=TOOLS, max_tokens=8000,
+        data = chat_completions_create(
+            messages,
+            model=MODEL,
+            base_url=BASE_URL,
+            api_key=API_KEY,
+            auth_header_name=AUTH_HEADER_NAME or "Authorization",
         )
-        # Append assistant turn
-        messages.append({"role": "assistant", "content": response.content})
-        # If the model didn't call a tool, we're done
-        if response.stop_reason != "tool_use":
-            return
-        # Execute each tool call, collect results
-        results = []
-        for block in response.content:
-            if block.type == "tool_use":
-                print(f"\033[33m$ {block.input['command']}\033[0m")
-                output = run_bash(block.input["command"])
-                print(output[:200])
-                results.append({"type": "tool_result", "tool_use_id": block.id,
-                                "content": output})
-        messages.append({"role": "user", "content": results})
-
-
-def agent_loop_openai(messages: list):
-    while True:
-        data = chat_completions_create(messages)
         msg = data["choices"][0]["message"]
         tool_calls = msg.get("tool_calls", [])
 
-        # Keep assistant turn in history
         assistant_message = {"role": "assistant"}
         if msg.get("content") is not None:
             assistant_message["content"] = msg["content"]
@@ -206,8 +177,7 @@ def agent_loop_openai(messages: list):
 
 if __name__ == "__main__":
     history = []
-    if OPENAI_COMPAT:
-        history.append({"role": "system", "content": SYSTEM})
+    history.append({"role": "system", "content": SYSTEM})
     while True:
         try:
             query = input("\033[36ms01 >> \033[0m")
@@ -215,19 +185,9 @@ if __name__ == "__main__":
             break
         if query.strip().lower() in ("q", "exit", ""):
             break
-        if OPENAI_COMPAT:
-            history.append({"role": "user", "content": query})
-            try:
-                agent_loop_openai(history)
-            except Exception as e:
-                print(f"Error: {e}")
-            print()
-        else:
-            history.append({"role": "user", "content": query})
+        history.append({"role": "user", "content": query})
+        try:
             agent_loop(history)
-            response_content = history[-1]["content"]
-            if isinstance(response_content, list):
-                for block in response_content:
-                    if hasattr(block, "text"):
-                        print(block.text)
-            print()
+        except Exception as e:
+            print(f"Error: {e}")
+        print()
